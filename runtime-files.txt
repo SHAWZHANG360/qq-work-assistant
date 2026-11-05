@@ -39,3 +39,5 @@ test_doctor.py
 family-members.mjs
 family-application.mjs
 family.test.mjs
+personal-check.mjs
+personal-check.test.mjs

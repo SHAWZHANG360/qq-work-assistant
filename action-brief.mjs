@@ -1,4 +1,5 @@
 // QQ presentation only: source analysis and evidence remain intact.
+import { personalCheckLine } from './personal-check.mjs';
 const plain = x => String(x ?? '').replace(/[\r\n\t]+/g, ' ').trim();
 const clip = (s,n) => Array.from(plain(s)).length>n?Array.from(plain(s)).slice(0,n-1).join('')+'…':plain(s);
 export function readableTime(value) {
@@ -24,7 +25,8 @@ export function formatActionBrief(value,{ownerName,maxChars=400,maxActions=3,rem
   if(!value||!Array.isArray(value.actions)||!Array.isArray(value.notes))throw new TypeError('Invalid analysis');
   const actions=uniqueActions(value.actions).map((a,i)=>({a,i,t:Math.min(...[a.deadline,a.calendarStart].filter(Boolean).map(x=>Date.parse(x.length===10?x+'T23:59:59+08:00':x)),Infinity)})).sort((a,b)=>a.t-b.t||a.i-b.i).map(x=>x.a);
   const selected=actions.slice(0,maxActions);
-  const lines=[];
+  const checkLine=personalCheckLine(value.personalCheck);
+  const lines=checkLine?[checkLine]:[];
   if(!selected.length)lines.push(/未提取到可读正文|正文尚未读取/.test([value.summary,...value.notes].join(' '))?'【要做】请重新发送可读附件或复制正文；当前未提取到可读正文。':'【要做】暂无明确待办。');
   else {
     if(selected.length>1)lines.push('【要做】');

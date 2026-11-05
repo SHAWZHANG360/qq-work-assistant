@@ -84,7 +84,7 @@ export function createDeepSeek({ apiKey, fetchImpl = fetch } = {}) {
     }
   }
   return {
-    analyzeMessage: (input, options = {}) => call(options, () => makePrompt(input, options.preferences), value => finalizeAnalysis(value, input)),
+    analyzeMessage: (input, options = {}) => call(options, () => makePrompt(input, options.preferences), value => finalizeAnalysis(value, input, options.preferences)),
     recognizeImages: (paths, options = {}) => call(options, async () => {
       const valid = await validateImagePaths(paths);
       const content = [{ type: 'text', text: JSON.stringify({ imageCount: valid.length, task: '逐张转录原文，只返回 JSON。' }) }];

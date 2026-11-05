@@ -1,8 +1,17 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["summary", "relevance", "actions", "questions", "notes"],
+  "required": ["summary", "relevance", "actions", "questions", "notes", "personalCheck"],
   "properties": {
+    "personalCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "evidence"],
+      "properties": {
+        "status": { "type": "string", "enum": ["matched", "not_found", "uncertain", "not_applicable"] },
+        "evidence": { "type": "string" }
+      }
+    },
     "summary": { "type": "string" },
     "relevance": { "type": "string", "enum": ["direct", "organizational", "reference", "uncertain"] },
     "actions": {
