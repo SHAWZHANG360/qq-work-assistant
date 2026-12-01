@@ -3,3 +3,4 @@
 ffccd51f12c4b9782e8db29d2521be915f7bf7a2312b133ae8a1b9b5784887d9  qq-work-assistant-v1.1.1.zip
 b1dc986bb2aac579b6b76795a68c62ff5794e4798f47dcf4ff18bc0ad3262a1a  qq-work-assistant-v1.2.0.zip
 e265cc27feb827b63768db99306a326318af1bc0dd392c6b8175895d7fcbcdb0  qq-work-assistant-v1.2.1.zip
+e67ca8f8c65b3b595cc3550f17247c580256933db5653af17ca5c798cefff502  qq-work-assistant-v1.3.0.zip

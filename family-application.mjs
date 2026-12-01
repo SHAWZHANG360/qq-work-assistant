@@ -2,7 +2,9 @@ import {createApplication} from './application.mjs';
 import {createStore} from './store.mjs';
 import {createFamilyMembers,validSender} from './family-members.mjs';
 import {createDeepSeekSettings} from './deepseek-settings.mjs';
+import {createBalanceMonitor} from './balance-monitor.mjs';
 import {createDocumentStore} from './documents.mjs';
+import {calendarHelp} from './calendar-commands.mjs';
 
 const help='发文字、图片或附件即可整理。/today 今日重点；提醒 查看自己的提醒；取消提醒 仅取消自己的待发提醒；/usage 查看自己的今日用量；/profile 姓名|单位|部门 设置个人关键词（留空填 -）。每条回复保留用量，费用由管理员的 API 账号统一支付。';
 const adminHelp='/invite 家人称呼 创建 15 分钟邀请；/family 查看家人和申请编号；/approve 编号 批准申请；/revoke 编号 停用家人并停止其后续收发；/cancel-invites 撤销未使用邀请。最多 3 位家人。';
@@ -13,7 +15,7 @@ const familyPreferences=profile=>({version:1,timeZone:'Asia/Taipei',ownerProfile
 /** One official QQ transport, isolated application/storage/preferences per authorized identity. */
 export function createFamilyApplication({appId,sharingEnabled=false,dataDir,preferences,Client,analyze,recognizeImages,formatAnalysis,secrets,pythonExecutable,
   settingsFactory=dir=>createDeepSeekSettings({dataDir:dir}),documentFactory=dir=>createDocumentStore({dataDir:dir,pythonExecutable}),
-  attachmentFactory,now=()=>Date.now()}) {
+  attachmentFactory,fetchBalance,now=()=>Date.now()}) {
   const rootStore=createStore(dataDir);
   let adminId=rootStore.getOwner();
   let members=sharingEnabled&&adminId?createFamilyMembers({dataDir,adminId,now}):null;
@@ -22,6 +24,30 @@ export function createFamilyApplication({appId,sharingEnabled=false,dataDir,pref
   let serial=Promise.resolve(),modelQueue=Promise.resolve();
   const identity=id=>id??rootStore.getOwner();
   const allowed=id=>Boolean(id)&&(id===rootStore.getOwner()||(sharingEnabled&&members?.get(id)?.status==='active'));
+  let balanceTimer;
+  const connected=()=>Boolean(physical && !stopped && status.state==='connected');
+  const balance=fetchBalance && createBalanceMonitor({dataDir,fetchBalance,now,notify:async text=>{
+    if(!connected() || !adminId || adminId!==rootStore.getOwner())return false;
+    await physical.push({senderId:adminId,content:text});
+    return true;
+  }});
+  function pollBalance(){
+    if(balance && adminId && connected())void balance.check().catch(()=>{});
+  }
+  async function sendText(payload, balanceQuery=false){
+    if(!balance || !adminId || payload.senderId!==adminId)return physical.reply(payload);
+    let delivered=false;
+    const statusText=await balance.check({reply:async notice=>{
+      if(!connected())return false;
+      const content=balanceQuery?notice:payload.content+'\n\n'+notice;
+      await physical.reply({...payload,content});
+      delivered=true;
+      return true;
+    }}).catch(()=>'暂时无法查询 DeepSeek 余额，请稍后再试。');
+    if(delivered)return;
+    if(!connected())throw new Error('QQ 已断开连接。');
+    await physical.reply({...payload,content:balanceQuery?statusText:payload.content});
+  }
   // Keep at most one paid inference active across all four users on the small server.
   function limited(fn,id) {return (input,options)=>{
     const task=modelQueue.then(()=>{if(stopped||(identity(id)&&!allowed(identity(id)))||options.signal?.aborted)throw Object.assign(new Error('Cancelled'),{code:'ANALYSIS_CANCELLED'});return fn(input,options);});
@@ -38,9 +64,11 @@ export function createFamilyApplication({appId,sharingEnabled=false,dataDir,pref
           .replace('请在服务器页面重新上传原文件；扫描件可改发清晰截图。','请把正文复制发来，或改发逐页清晰截图。')
           .replace('请检查 DeepSeek 密钥、余额或服务状态，再在服务器页面重试。','请联系管理员检查模型服务，恢复后重新发送清晰图片。')
           .replace('请检查 DeepSeek 密钥、余额或服务状态，然后在服务器页面重试。','请联系管理员检查模型服务，恢复后重新发送需要整理的内容。')
-          .replace('请查看服务器页面','请联系管理员检查服务');
-        return physical.reply({...payload,content});}
+          .replace('请查看服务器页面','请联系管理员检查服务')
+          .replace('，或从管理页“我的日历文件”下载','');
+        return sendText({...payload,content});}
       async push(payload){if(!this.running||!physical||!allowed(identity(id))||payload.senderId!==identity(id))throw new Error('Unauthorized reminder');return physical.push(payload);}
+      async replyCalendar(payload){if(!this.running||!physical||!allowed(identity(id))||payload.senderId!==identity(id))throw new Error('Unauthorized calendar');return physical.replyCalendar(payload);}
     }
     const app=createApplication({appId,dataDir:dir,preferences:prefs,Client:Bridge,analyze:limited(analyze,id),recognizeImages:limited(recognizeImages,id),formatAnalysis,secrets,
       modelSettings:settingsFactory(dir),documentStore:documentFactory(dir),...(attachmentFactory?{attachmentStore:attachmentFactory(dir)}:{})});
@@ -54,7 +82,7 @@ export function createFamilyApplication({appId,sharingEnabled=false,dataDir,pref
   }
   async function respond(message,text) {
     if(!physical||status.state!=='connected'||stopped)return;
-    await physical.reply({senderId:message.senderId,messageId:message.id,content:text.slice(0,3000),msgSeq:1});
+    await sendText({senderId:message.senderId,messageId:message.id,content:text.slice(0,3000),msgSeq:1});
   }
   function eventKey(m){return m.senderId+'|'+m.id;}
   async function control(message) {
@@ -94,7 +122,11 @@ export function createFamilyApplication({appId,sharingEnabled=false,dataDir,pref
     } else if(allowed(message.senderId)&&text==='/usage') {
       const u=apps.get(message.senderId).app.state().usage.today;
       await respond(message,`【你的今日用量】\n${u.totalTokens.toLocaleString('en-US')} token（已知统计）\n输入 ${u.inputTokens} + 输出 ${u.outputTokens}；${u.calls} 次调用${u.unknownCalls?`，${u.unknownCalls} 次未返回统计`:''}。\n仅包含你自己的用量；API 费用由管理员统一支付。`);
-    } else if(allowed(message.senderId)&&text==='/help') {await respond(message,help+(isAdmin?'\n\n'+(sharingEnabled?adminHelp:'当前仅本人使用，共享已关闭。'):''));}
+    } else if(allowed(message.senderId)&&text==='/help') {
+      const sharingHelp=sharingEnabled?adminHelp:'当前仅本人使用，共享已关闭。';
+      const balanceHelp=balance?'\n/余额 查看 DeepSeek 是否到达提醒线及最近确认时间。':'';
+      await respond(message,help+'\n'+calendarHelp+(isAdmin?'\n\n'+sharingHelp+balanceHelp:''));
+    }
     else if(privileged){await respond(message,adminHelp);}
     else return false;
     if(result?.error)await respond(message,result.error);
@@ -107,10 +139,16 @@ export function createFamilyApplication({appId,sharingEnabled=false,dataDir,pref
     if(!adminId){
       await admin.receive(message);
       adminId=rootStore.getOwner();
-      if(adminId){apps.delete(null);apps.set(adminId,{app:admin,preferences});if(sharingEnabled)members=createFamilyMembers({dataDir,adminId,now});}
+      if(adminId){apps.delete(null);apps.set(adminId,{app:admin,preferences});if(sharingEnabled)members=createFamilyMembers({dataDir,adminId,now});pollBalance();}
       return;
     }
     const text=(message.text??'').trim();
+    if(!message.attachments?.length && !message.messageType && !message.isQuote && (text==='/余额'||text==='/balance')){
+      if(age>240_000 || !allowed(message.senderId))return;
+      if(message.senderId!==adminId || !balance)await respond(message,message.senderId===adminId?'余额查询尚未启用。':'仅管理员可以查看账户余额。');
+      else await sendText({senderId:adminId,messageId:message.id,msgSeq:1},true);
+      return;
+    }
     const looksControl=/^(?:\/(?:invite|family|approve|revoke|cancel-invites|join|profile|usage|help)(?:\s|$)|加入\s)/.test(text);
     // Old membership/profile commands must not be replayed after reconnect.
     if(looksControl){if(age>240_000)return;const consumed=await control(message);if(consumed)return;}
@@ -130,19 +168,21 @@ export function createFamilyApplication({appId,sharingEnabled=false,dataDir,pref
         for(const member of members?.active()??[])await activate(member);
         const secret=await secrets.load();
         physical=new Client({appId:admin.state().appId,clientSecret:secret,onMessage:receive,
-          onStatus:s=>{status={state:s.state,message:s.message};for(const bridge of bridges)bridge.options.onStatus(status);},
+          onStatus:s=>{status={state:s.state,message:s.message};for(const bridge of bridges)bridge.options.onStatus(status);pollBalance();},
           onDiagnostic:()=>{}});
         physical.start();
+        if(balance && !balanceTimer){balanceTimer=setInterval(pollBalance,15*60*1000);balanceTimer.unref?.();}
       }catch(e){this.stop();throw e;}
     },
     receive,
     state(){return {...admin.state(),family:{enabled:sharingEnabled,...(members?.summary()??{maxFamily:3,members:[],pendingInvites:0}),warning:controlWarning,usageByMember:(members?.active()??[]).map(m=>({id:m.id,label:m.label,today:apps.get(m.senderId)?.app.state().usage.today??null}))}};},
     uploadDocuments:input=>admin.uploadDocuments(input),
+    downloadCalendar:id=>admin.downloadCalendar(id),
     saveModelSettings:input=>admin.saveModelSettings(input),
     testAnalysis:()=>admin.testAnalysis(),
     retry:()=>admin.retry(),
     setPaused:value=>admin.setPaused(value),
     configure:()=>{throw new Error('云端凭据由管理员配置。');},
-    stop(){stopped=true;physical?.stop();for(const {app} of apps.values())app.stop();},
+    stop(){stopped=true;clearInterval(balanceTimer);physical?.stop();for(const {app} of apps.values())app.stop();},
   };
 }

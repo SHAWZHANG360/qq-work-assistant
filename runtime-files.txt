@@ -41,3 +41,12 @@ family-application.mjs
 family.test.mjs
 personal-check.mjs
 personal-check.test.mjs
+balance-monitor.mjs
+balance-monitor.test.mjs
+deepseek-balance.mjs
+deepseek-balance.test.mjs
+calendar-commands.mjs
+calendar-file.mjs
+calendar-file.test.mjs
+personal-timing.mjs
+personal-timing.test.mjs

@@ -10,8 +10,8 @@ function temp(t){const p=fs.mkdtempSync(path.join(os.tmpdir(),'qq-family-test-')
 const settings=()=>({async initialize(){},getSettings:()=>({textModel:'deepseek-flash',imageModel:'deepseek-flash',reasoningEffort:'none'}),getSnapshot:()=>({settings:{},models:[]}),async save(){}});
 const result=(title,deadline=null)=>({summary:title,relevance:'direct',actions:[{title,deadline,calendarStart:null,calendarEnd:null,owner:'',location:'',needsConfirmation:false}],questions:[],notes:[]});
 async function waitFor(fn,timeout=2500){const end=Date.now()+timeout;while(Date.now()<end){if(fn())return;await new Promise(r=>setTimeout(r,10));}throw new Error('condition timeout');}
-function fixture(t,{dataDir=temp(t),...overrides}={}) {
-  if(!fs.existsSync(path.join(dataDir,'owner.json')))fs.writeFileSync(path.join(dataDir,'owner.json'),JSON.stringify({openid:'test-admin',pairedAt:'2026-01-01T00:00:00Z'}));
+function fixture(t,{dataDir=temp(t),bound=true,...overrides}={}) {
+  if(bound&&!fs.existsSync(path.join(dataDir,'owner.json')))fs.writeFileSync(path.join(dataDir,'owner.json'),JSON.stringify({openid:'test-admin',pairedAt:'2026-01-01T00:00:00Z'}));
   const replies=[],pushes=[],calls=[],clients=[];let seq=0,inFlight=0,maxConcurrent=0;
   class Client {constructor(options){this.options=options;clients.push(this);}start(){this.options.onStatus({state:'connected',message:'test'});}stop(){}async reply(p){replies.push(p);}async push(p){pushes.push(p);}}
   const app=createFamilyApplication({appId:'987654321',sharingEnabled:true,dataDir,preferences:{ownerProfile:{name:'ADMIN-ONLY-PROFILE'},relevanceKeywords:['ADMIN-ONLY-KEYWORD']},Client,
@@ -29,6 +29,48 @@ function fixture(t,{dataDir=temp(t),...overrides}={}) {
   }
   return {app,dataDir,replies,pushes,calls,clients,send,message,join,maxConcurrent:()=>maxConcurrent};
 }
+
+test('a new personal installation starts balance checks only after the owner is bound',async t=>{
+  let queries=0;
+  const f=fixture(t,{bound:false,sharingEnabled:false,fetchBalance:async()=>{
+    queries++;return {is_available:true,balance_infos:[{currency:'CNY',total_balance:'20'}]};
+  }});
+  await f.app.restore();
+  await f.send('stranger','/余额');assert.equal(queries,0);
+  await f.send('test-admin',f.app.state().pairingCommand);
+  await f.send('test-admin','/余额');
+  assert.match(f.replies.at(-1).content,/高于提醒线/);
+  assert.equal(queries,1);assert.equal(f.calls.length,0);
+});
+
+test('only the administrator sees balance status, without model calls',async t=>{
+  let queries=0;
+  const f=fixture(t,{fetchBalance:async()=>{queries++;return {is_available:true,balance_infos:[{currency:'CNY',total_balance:'28.72'}]};}});
+  await f.app.restore();await f.send('test-admin','/余额');
+  assert.match(f.replies.at(-1).content,/高于提醒线/);
+  await f.join('family-1');await f.send('family-1','/余额');
+  assert.match(f.replies.at(-1).content,/仅管理员/);
+  const before=f.replies.length;await f.send('stranger','/balance');
+  assert.equal(f.replies.length,before);assert.equal(f.calls.length,0);
+  assert.equal(queries,1);assert.equal(f.pushes.length,0);
+});
+
+test('a blocked proactive alert is attached once to the next administrator reply',async t=>{
+  let release,rejected=0;
+  const f=fixture(t,{fetchBalance:()=>new Promise(resolve=>{release=resolve;})});
+  await f.app.restore();
+  f.clients[0].push=async p=>{assert.equal(p.senderId,'test-admin');rejected++;throw new Error('QQ quota');};
+  await waitFor(()=>typeof release==='function');
+  release({is_available:true,balance_infos:[{currency:'CNY',total_balance:'3.54'}]});
+  await waitFor(()=>rejected===1);
+  await f.send('test-admin','/help','balance-alert');
+  const matches=f.replies.filter(p=>p.messageId==='balance-alert');
+  assert.equal(matches.length,1);assert.equal(matches[0].msgSeq,1);
+  assert.match(matches[0].content,/\/invite/);assert.match(matches[0].content,/已到提醒线/);
+  await f.send('test-admin','/help');
+  assert.doesNotMatch(f.replies.at(-1).content,/已到提醒线/);
+  assert.equal(f.calls.length,0);
+});
 
 test('registry caps family at 3, requires approval, expires invites and blocks replay',t=>{
   const dataDir=temp(t);let now=1000;const m=createFamilyMembers({dataDir,adminId:'test-admin',now:()=>now});
@@ -169,4 +211,25 @@ test('images, attachment extraction and admin web uploads stay in their tenant',
   const before=f.calls.length;await f.send('family-1','加入 malformed-secret');assert.equal(f.calls.length,before);
   await f.app.receive({...f.message('family-1',''),messageType:101});
   assert.match(f.replies.at(-1).content,/逐页截图/);assert.doesNotMatch(f.replies.at(-1).content,/请在服务器/);
+});
+
+test('a family member receives only their own calendar, and admin cannot download it by ID',async t=>{
+  const f=fixture(t,{analyze:async input=>{
+    const r=result('参加行政会议');
+    Object.assign(r.actions[0],{owner:'示例甲',evidence:input.text,calendarStart:'2099-12-16T14:30:00+08:00'});
+    return r;
+  }});
+  await f.app.restore();
+  const sent=[];f.clients[0].replyCalendar=async p=>sent.push(p);
+  const memberId=await f.join('cal-member');
+  await f.send('cal-member','/profile 示例甲|-|-');
+  await f.send('cal-member','请示例甲于2099年12月16日14:30参加行政会议。');
+  await waitFor(()=>sent.length===1);
+  assert.equal(sent[0].senderId,'cal-member');
+  await f.send('test-admin','/日历');await f.send('outsider','/日历');
+  assert.equal(sent.length,1);
+  const memberFile=fs.readdirSync(path.join(f.dataDir,'family-users',memberId,'calendars'))[0];
+  const id=memberFile.match(/([a-f0-9]{64})\.ics$/)[1];
+  assert.equal(f.app.downloadCalendar(id),null);assert.deepEqual(f.app.state().calendars,[]);
+  await f.send('cal-member','/日历');assert.equal(sent.length,2);assert.equal(sent[1].content,sent[0].content);
 });

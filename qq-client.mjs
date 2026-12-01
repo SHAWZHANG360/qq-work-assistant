@@ -107,6 +107,25 @@ export class QQClient {
     }, this.#generation);
   }
 
+  async replyCalendar({ senderId, messageId, filename, content, msgSeq = 2 } = {}) {
+    if (!this.#running) throw new QQClientError('QQ 客户端尚未启动。');
+    if (!nonempty(senderId, 256) || !nonempty(messageId, 4096) || !Number.isInteger(msgSeq) ||
+        msgSeq < 1 || msgSeq > 4 || typeof filename !== 'string' || !/^[\p{L}\p{N}_-]{1,100}\.ics$/u.test(filename) ||
+        typeof content !== 'string' || !content.startsWith('BEGIN:VCALENDAR\r\n') ||
+        !content.endsWith('END:VCALENDAR\r\n') || Buffer.byteLength(content) > 128 * 1024) {
+      throw new QQClientError('日历附件参数无效。');
+    }
+    const endpoint = '/v2/users/' + encodeURIComponent(senderId);
+    const generation = this.#generation;
+    const uploaded = await this.#authorizedRequest(endpoint + '/files', {
+      method: 'POST', body: { file_type: 4, file_name: filename, file_data: Buffer.from(content).toString('base64'), srv_send_msg: false },
+    }, generation);
+    if (!nonempty(uploaded.file_info, 65536)) throw new QQClientError('QQ 未返回可用的日历文件凭证。');
+    return this.#authorizedRequest(endpoint + '/messages', {
+      method: 'POST', body: { msg_type: 7, msg_id: messageId, msg_seq: msgSeq, media: { file_info: uploaded.file_info } },
+    }, generation);
+  }
+
   async push({senderId,content}={}) {
     if(!this.#running)throw new QQClientError('QQ 客户端尚未启动。');
     if(!nonempty(senderId,256)||!nonempty(content,3000))throw new QQClientError('提醒参数无效。');
@@ -403,6 +422,7 @@ export class QQClient {
           Promise.resolve().then(() => this.#onMessage({
             id: data.id, senderId: data.author.user_openid,
             text: typeof data.content === 'string' ? data.content : '',
+            ...(data.message_reference ? { isQuote:true } : {}),
             timestamp: typeof data.timestamp === 'string' ? data.timestamp : null,
             attachments: Array.isArray(data.attachments) ? data.attachments : [],
             messageType: Number.isSafeInteger(data.message_type) ? data.message_type : 0,

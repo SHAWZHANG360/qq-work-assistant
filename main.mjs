@@ -6,6 +6,7 @@ import { createLocalServer } from './server.mjs';
 import { QQClient } from './qq-client.mjs';
 import { formatAnalysis } from './analyzer.mjs';
 import { createDeepSeek } from './deepseek.mjs';
+import { createBalanceReader } from './deepseek-balance.mjs';
 import { createDeepSeekSettings } from './deepseek-settings.mjs';
 import { createDocumentStore } from './documents.mjs';
 import { validateConfig, preferencesFor } from './config.mjs';
@@ -19,6 +20,7 @@ export async function startAssistant({ config, dataDir, pythonExecutable, port =
   const server = createLocalServer({ port, application: {
     state: () => application.state(),
     uploadDocuments: body => application.uploadDocuments(body),
+    downloadCalendar: id => application.downloadCalendar(id),
     configure: async () => { throw new Error('请运行服务器配置向导。'); },
     saveModelSettings: body => application.saveModelSettings(body),
     testAnalysis: () => application.testAnalysis(), setPaused: body => application.setPaused(body),
@@ -30,7 +32,11 @@ export async function startAssistant({ config, dataDir, pythonExecutable, port =
   });
   try {
     fs.mkdirSync(dataDir,{ recursive:true,mode:0o700 });
-    provider ??= createDeepSeek({ apiKey: config.deepseekApiKey });
+    // Supplying a test provider replaces all external DeepSeek calls, including balance checks.
+    provider ??= {
+      ...createDeepSeek({ apiKey: config.deepseekApiKey }),
+      fetchBalance: createBalanceReader({ apiKey: config.deepseekApiKey }),
+    };
     application = createFamilyApplication({ appId: config.appId, sharingEnabled:config.sharingEnabled, dataDir, preferences: preferencesFor(config), Client,
       ...provider, analyze: provider.analyzeMessage, formatAnalysis,
       secrets: { exists: () => true, load: async () => config.qqAppSecret },

@@ -26,3 +26,8 @@ family-members.json
 family-enabled.json
 family-users/
 config-before-sharing-*.json.bak
+balance-monitor.json
+balance-monitor.json.tmp
+calendar-commands.json
+calendars/
+*.ics

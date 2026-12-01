@@ -20,6 +20,19 @@ export function createLocalServer({ application, port = 18080, onStop = () => {}
     if (request.url === '/health' && request.method === 'GET') return send(200, { app: 'qq-work-assistant', running: true });
     if (request.url === '/' && request.method === 'GET') { response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); response.end(html); return; }
     if (!equal(request.headers['x-local-token'])) return send(403, { error: '请重新打开本机设置页。' });
+    const calendarId = /^\/api\/calendars\/([a-f0-9]{64})$/.exec(request.url)?.[1];
+    if (calendarId && request.method === 'GET') {
+      try {
+        const file = application.downloadCalendar(calendarId);
+        if (!file) return send(404, { error: '未找到这份日历。' });
+        response.writeHead(200, {
+          'Content-Type': 'text/calendar; charset=utf-8',
+          'Content-Disposition': "attachment; filename=\"schedule.ics\"; filename*=UTF-8''" + encodeURIComponent(file.filename),
+        });
+        response.end(file.content);
+      } catch { return send(503, { error: '日历文件暂时无法读取。' }); }
+      return;
+    }
     if (request.url === '/api/state' && request.method === 'GET') {
       try { return send(200, application.state()); }
       catch { return send(503, { error: '本机程序正在初始化，请稍后刷新。' }); }

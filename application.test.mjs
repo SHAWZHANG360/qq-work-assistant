@@ -38,6 +38,54 @@ async function settled(app) {
   throw new Error('queue did not settle');
 }
 
+test('named forward creates one exact reminder and administrative calendar, manual export is scoped and replay safe', async t => {
+  const files = [];
+  class Client {
+    constructor(o){this.options=o;}
+    start(){this.options.onStatus({state:'connected'});}
+    stop(){}
+    async reply(){}
+    async replyCalendar(payload){files.push(payload);}
+  }
+  const source = '请示例甲于2099年12月16日14:30参加行政会议。';
+  const start = '2099-12-16T14:30:00+08:00';
+  const action = {title:'参加行政会议',owner:'示例甲',deadline:null,calendarStart:start,calendarEnd:null,location:null,evidence:source,needsConfirmation:false};
+  const { app, msg, calls } = make(t,{preferences:{ownerProfile:{name:'示例甲'}}, Client,
+    analyze: async input => { calls.push(input); return {...sampleResult,actions:[action]}; }});
+  await app.restore(); await app.receive(msg('bind',app.state().pairingCommand));
+  await app.receive(msg('notice',source)); await settled(app);
+  assert.equal(files.length,1); assert.match(files[0].content,/DTSTART:20991216T063000Z/);
+  assert.match(files[0].content,/COLOR:yellow/); assert.equal(app.state().calendars.length,1);
+  assert.equal(app.state().reminders.length,1); assert.equal(Date.parse(app.state().reminders[0].dueAt),Date.parse(start));
+  await app.receive(msg('notice',source)); await app.receive(msg('steal','/日历','stranger'));
+  const cmd=msg('export','/日历'); await app.receive(cmd); await app.receive(cmd);
+  assert.equal(files.length,2); assert.equal(files[1].content,files[0].content);
+  assert.equal(calls.length,1); assert.equal(app.state().reminders.length,1);
+  await app.receive(msg('override','/日历 行政 2099-12-17 10:00'));
+  assert.equal(files.length,3); assert.match(files[2].content,/DTSTART:20991217T020000Z/);
+  assert.equal(app.state().reminders.length,1);
+  await app.receive(msg('empty-card','','owner-openid',{messageType:102}));
+  await app.receive(msg('not-older','/日历')); assert.equal(files.length,3);
+});
+
+test('notification mentioning calendar stays data; manual export uses last notice without charging or adding reminders',async t=>{
+  const files=[], texts=[];
+  class Client {
+    constructor(o){this.options=o;} start(){this.options.onStatus({state:'connected'});} stop(){}
+    async reply(p){texts.push(p.content);} async replyCalendar(p){files.push(p);}
+  }
+  const source='请于2099年12月18日09:00参加日历培训。';
+  const action={title:'参加日历培训',owner:null,deadline:null,calendarStart:'2099-12-18T09:00:00+08:00',calendarEnd:null,location:null,evidence:source,needsConfirmation:false};
+  const {app,msg,calls}=make(t,{preferences:{ownerProfile:{name:'示例甲'}}, Client, analyze:async input=>{calls.push(input);return {...sampleResult,actions:[action]};}});
+  await app.restore(); await app.receive(msg('bind',app.state().pairingCommand)); const before=Date.now();
+  await app.receive(msg('event',source)); await settled(app);
+  assert.equal(files.length,0); const [r]=app.state().reminders; assert.equal(r.defaultTime,true);
+  assert.ok(Math.abs(Date.parse(r.dueAt)-before-3*3600000)<5000);
+  await app.receive(msg('export','/日历')); assert.equal(files.length,1); assert.doesNotMatch(files[0].content,/COLOR:/);
+  assert.equal(calls.length,1); assert.equal(app.state().reminders.length,1);
+  await app.receive(msg('bad','/日历 2099-02-30 15:00')); assert.match(texts.at(-1),/无效/);
+});
+
 test('only the paired owner can store, analyze or receive replies; IDs deduplicate', async t => {
   const { app, dataDir, replies, calls, msg } = make(t);
   await app.restore();

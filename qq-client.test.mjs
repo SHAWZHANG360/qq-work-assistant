@@ -142,6 +142,24 @@ test('proactive reminders use official C2C without an expired or invented messag
   assert.deepEqual(f.requests.at(-1).json,{content:'提醒测试',msg_type:0});
 });
 
+test('calendar attachment uploads to the original C2C recipient then replies once with the file handle', async t => {
+  const f = fixture(t, {handler:req => req.url.endsWith('/files') ? Response.json({file_info:'mock-handle'}) : undefined});
+  await f.open();
+  const content='BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n';
+  await f.client.replyCalendar({senderId:'owner-openid', messageId:'msg-22', filename:'行政-2026-12-01.ics', content, msgSeq:3});
+  const [upload, send]=f.requests.slice(-2);
+  assert.equal(upload.url,'https://api.bot.qq.com/v2/users/owner-openid/files');
+  assert.deepEqual(upload.json,{file_type:4,file_name:'行政-2026-12-01.ics',file_data:Buffer.from(content).toString('base64'),srv_send_msg:false});
+  assert.equal(send.url,'https://api.bot.qq.com/v2/users/owner-openid/messages');
+  assert.deepEqual(send.json,{msg_type:7,msg_id:'msg-22',msg_seq:3,media:{file_info:'mock-handle'}});
+});
+
+test('missing attachment handle does not send an empty file message', async t => {
+  const f=fixture(t);await f.open();
+  await assert.rejects(f.client.replyCalendar({senderId:'u',messageId:'m',filename:'日程.ics',content:'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n'}),QQClientError);
+  assert.equal(f.requests.filter(req=>req.url.endsWith('/messages')).length,0);
+});
+
 test('HTTP 200 token business error fails closed without echoing secrets or server messages', async t => {
   const f = fixture(t, { handler: req => req.url.endsWith('/app/getAppAccessToken')
     ? Response.json({ code: 100016, message: `server echo ${SECRET} ${TOKEN} ${CONTENT}` }) : undefined });

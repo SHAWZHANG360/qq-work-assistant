@@ -78,7 +78,7 @@ sudo apt-get update
 sudo apt-get install -y unzip
 mkdir -p ~/qq-assistant-setup
 cd ~/qq-assistant-setup
-unzip ~/qq-work-assistant-v1.2.0.zip
+unzip ~/qq-work-assistant-v1.3.0.zip
 cd qq-work-assistant
 python3 doctor.py --json
 ```
@@ -112,7 +112,7 @@ python3 doctor.py --json
 
 ## 6. 什么才叫完成
 
-代码测试通过、服务 active、QQ 已连接、本人已绑定、真实分析成功是不同的检查。最后需分别验收文字、图片、附件，以及三种时间规则。无时间的真实提醒需要等三小时；不能改生产时间来假装通过。
+代码测试通过、服务 active、QQ 已连接、本人已绑定、真实分析成功是不同的检查。最后分别验收文字、图片、附件和三种时间规则。虚构通知点名当前使用者且有对应的未来时刻时，应生成日历。再单独发 `/日历`、打开 ICS 并在手机保存，管理员发 `/余额` 查最近一次余额状态。无时间的真实提醒需等满三小时。具体步骤见[安装教程](安装教程.md#把一条通知存进手机日历)。
 
 `sudo python3 /opt/qq-work-assistant/doctor.py --json --require-ready` 的成功仅表示可以开始消息测试。`analysisReady=false` 在首次分析前是正常的；真实模型调用成功需要另做测试。管理页及 QQ 的“提醒”命令用于查看待发和失败状态。
 

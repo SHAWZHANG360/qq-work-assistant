@@ -13,10 +13,15 @@ class MockClient {
 const config=JSON.parse(fs.readFileSync(path.join(process.env.CREDENTIALS_DIRECTORY,'assistant-config'),'utf8'));
 const runtime=await startAssistant({config,dataDir:'/var/lib/qq-work-assistant',
   pythonExecutable:'/opt/qq-work-assistant/.venv/bin/python',Client:MockClient,
-  provider:{analyzeMessage:async()=>({summary:'CI synthetic result',relevance:'direct',actions:[],questions:[],notes:[]})}});
+  provider:{
+    analyzeMessage:async()=>({summary:'CI synthetic result',relevance:'direct',actions:[],questions:[],notes:[]}),
+    fetchBalance:async()=>({is_available:true,balance_infos:[{currency:'CNY',total_balance:'10.00'}]}),
+  }});
 if (!runtime.application.state().bound) {
   await runtime.application.receive({id:'ci-only-binding',senderId:'ci-only-owner',timestamp:new Date().toISOString(),text:runtime.application.state().pairingCommand});
 }
+await runtime.application.receive({id:crypto.randomUUID(),senderId:'ci-only-owner',timestamp:new Date().toISOString(),text:'/余额'});
+assert.match(replies.at(-1).content,/高于提醒线/);
 if(config.sharingEnabled){
   const send=(senderId,text)=>runtime.application.receive({id:crypto.randomUUID(),senderId,text,timestamp:new Date().toISOString()});
   if(!runtime.application.state().family.members.length){

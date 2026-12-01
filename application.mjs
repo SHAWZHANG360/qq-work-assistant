@@ -8,6 +8,9 @@ import { createUsageStore, formatUsage } from './usage-store.mjs';
 import { createDocumentStore, isDocumentAttachment } from './documents.mjs';
 import { formatActionBrief } from './action-brief.mjs';
 import { createReminders } from './reminders.mjs';
+import { createCalendarStore } from './calendar-file.mjs';
+import { planPersonalTiming } from './personal-timing.mjs';
+import { calendarHelp, classifyCalendar, manualSelection, parseCalendarCommand } from './calendar-commands.mjs';
 
 export function localDay(date = new Date()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date).map(p => [p.type, p.value]));
@@ -32,6 +35,9 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
   const store = createStore(dataDir);
   const usage = createUsageStore({ dataDir });
   const reminders = createReminders({ dataDir });
+  const calendars = createCalendarStore({ dataDir });
+  const calendarCommandsFile = path.join(dataDir, 'calendar-commands.json');
+  const seenCalendarCommands = new Map(fs.existsSync(calendarCommandsFile) ? JSON.parse(fs.readFileSync(calendarCommandsFile,'utf8')) : []);
   store.ensurePairingCode();
   const jobs = [];
   // Signed attachment links exist only in memory, never in raw logs or job files.
@@ -126,11 +132,12 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
     return lines.join('\n');
   }
   function brief(result, maxChars = 400, job = null) {
-    return formatActionBrief(result, { maxChars, maxActions: 3, ownerName: preferences?.ownerProfile?.name, reminders: job ? reminders.forJob(digestId(job.message.id)) : [] });
+    const text = formatActionBrief(result, { maxChars, maxActions: 3, ownerName: preferences?.ownerProfile?.name, reminders: job ? reminders.forJob(digestId(job.message.id)) : [] });
+    return job?.timing?.pastActions?.length && !text.includes('时间已过') ? text+'\n有事项的原文时间已过。' : text;
   }
   function scheduleReminder(job) {
     try {
-      reminders.schedule({jobId:digestId(job.message.id),owner:store.getOwner(),receivedAt:job.receivedAt,actions:job.result.actions});
+      reminders.schedule({jobId:digestId(job.message.id),owner:store.getOwner(),receivedAt:job.receivedAt,actions:job.timing?.reminderActions ?? job.result.actions});
       reminderWarning='';
     } catch { reminderWarning='提醒未保存，请在管理页检查；分析结果已保留。'; }
   }
@@ -165,6 +172,47 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
     if (Date.now() - new Date(message.timestamp).getTime() > 240000) return false;
     try { await client.reply({ senderId: message.senderId, messageId: message.id, content: content.slice(0, 3500), msgSeq }); return true; }
     catch { lastError = 'QQ 回复发送未成功，分析结果仍保存在服务器页面和工作日志。'; return false; }
+  }
+  function saveCalendar(job, events) {
+    return calendars.save({sourceId:digestId(job.message.id), events:events.map(e => ({...e, category:e.category || classifyCalendar(e.title)})), createdAt:job.receivedAt});
+  }
+  async function sendCalendar(message, file, msgSeq) {
+    if (message.id.startsWith('local-upload:')) return '';
+    if (stopping || store.getOwner() !== message.senderId || !client || network.state !== 'connected' ||
+        Date.now() - Date.parse(message.timestamp) > 240000) return '日历文件已保存。';
+    try {
+      await client.replyCalendar({senderId:message.senderId,messageId:message.id,msgSeq,filename:file.filename,content:file.content});
+      return '';
+    } catch { return '日历文件已生成，QQ 附件未确认送达。可单独发送 /日历 再取，或从管理页“我的日历文件”下载。'; }
+  }
+  function latestCalendarSource() {
+    // An unreadable forward must not cause an older, unrelated event to be exported.
+    let latest;
+    const owner = store.getOwner();
+    for (const file of fs.readdirSync(path.join(dataDir,'messages')).filter(n => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n))) {
+      for (const record of store.readDaily(file.slice(0,-6))) {
+        if (record.senderId === owner && (!latest || record.receivedAt >= latest.receivedAt)) latest = record;
+      }
+    }
+    return latest && jobs.find(j => j.message.id === latest.id);
+  }
+  async function handleCalendar(message, command) {
+    const now = Date.now(), time = Date.parse(message.timestamp);
+    if (!Number.isFinite(time) || time < now-240000 || time > now+60000 || !message.id) return;
+    const key = digestId(message.id);
+    for (const [id,until] of seenCalendarCommands) if (until < now) seenCalendarCommands.delete(id);
+    if (seenCalendarCommands.has(key)) return;
+    seenCalendarCommands.set(key,time+240000);
+    writeJson(calendarCommandsFile, [...seenCalendarCommands]);
+    if (command.error) { await reply(message, command.error); return; }
+    const job = latestCalendarSource();
+    const selection = manualSelection(job, command, preferences?.ownerProfile?.name);
+    if (selection.error) { await reply(message, selection.error); return; }
+    let file;
+    try { file = saveCalendar(job,selection.events); }
+    catch { await reply(message,'日历文件保存失败，请稍后单独发送 /日历 重试。'); return; }
+    const warning = await sendCalendar(message, file, 1);
+    if (warning) await reply(message, warning, 2);
   }
   async function drain() {
     if (busy || testBusy || paused || stopping) return;
@@ -248,6 +296,12 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
             }
             result.notes = [...new Set([...result.notes, ...documentNotes])].slice(0, 8);
           }
+          job.timing = planPersonalTiming({result,text,name:preferences?.ownerProfile?.name,receivedAt:job.receivedAt,imageUncertain,documentUncertain});
+          let calendarFile,calendarWarning='';
+          if (job.timing.autoEvents.length) {
+            try { calendarFile = saveCalendar(job,job.timing.autoEvents); }
+            catch { calendarWarning = '日历文件保存失败，请稍后单独发送 /日历 重试。'; }
+          }
           job.result = result; job.state = 'complete'; job.completedAt = new Date().toISOString(); job.reminderRequested = true;
           if (job.error && lastError === job.error) lastError = '';
           delete job.error; delete job.phase; attachmentSources.delete(job.message.id);
@@ -255,6 +309,8 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
           scheduleReminder(job);
           const delivered = await reply(job.message, `${brief(result,400,job)}${reminderWarning?'\n'+reminderWarning:''}\n\n${formatUsage(usage.forJob(digestId(job.message.id)))}`, 2);
           job.deliveredToQQ = delivered; persist(job);
+          if (calendarFile) calendarWarning = await sendCalendar(job.message,calendarFile,3);
+          if (calendarWarning) await reply(job.message,calendarWarning,4);
         } catch (error) {
           job.state = 'failed'; job.error = error?.code === 'ANALYSIS_INPUT'
             ? '本条文字和图片识别结果过长或输入无效，请将通知分成较短的几条重新发送。'
@@ -273,6 +329,8 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
   }
   async function receive(message) {
     if (stopping) return;
+    const command = parseCalendarCommand(message);
+    if (command && store.getOwner() === message.senderId) { await handleCalendar(message,command); return; }
     if (message.messageType && !message.attachments?.length) message = { ...message, attachments: [{}] };
     // A card/quote preview is not the full underlying notice. Ask for its images directly.
     const hasImages = ![3, 101, 102, 103].includes(message.messageType) && Array.isArray(message.attachments) && message.attachments.some(isImageAttachment);
@@ -295,7 +353,7 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
     if (['/cancel-reminders','取消提醒'].includes(trimmed)) { await reply(message, `已取消 ${reminders.cancel(store.getOwner())} 条待发送提醒。`, 1); return; }
     if (trimmed === '/today') { await reply(message, dailyBrief(localDay()), 1); return; }
     if (trimmed === '/help') {
-      await reply(message, '发通知文字、图片或附件，我会直接列出要做的事，保留用量。有明确时刻就按原文提醒，时间已过则标注已过且不新建提醒，没有具体时刻默认收到后3小时提醒（不是原文截止时间）。发送“提醒”查看安排，发送“取消提醒”取消全部待发送提醒；/today 查看今天重点。提醒受 QQ 平台权限和额度限制，失败状态会保留。', 1); return;
+      await reply(message, calendarHelp+' 发送“提醒”查看安排，/today 查看今天重点。', 1); return;
     }
     let recoveredRecord;
     if (!outcome.saved) {
@@ -391,10 +449,11 @@ export function createApplication({ appId: configuredAppId, dataDir, preferences
       const catalog = modelSettings.getSnapshot();
       return { appId, network, credentialsSaved: secrets.exists(), bound: Boolean(owner), pairingCommand: owner ? null : `绑定 ${store.ensurePairingCode()}`, analysisReady, analysisBusy: busy || testBusy, uploadBusy, analysisPaused: paused, lastError, lastReceivedAt, pending: jobs.filter(j => ['pending', 'processing'].includes(j.state)).length, completed: jobs.filter(j => j.state === 'complete').length, failed: jobs.filter(j => j.state === 'failed').length, report: dailyReport(localDay()), dailyBrief: dailyBrief(localDay()), dataDir,
         modelSettings: catalog.settings, modelCatalog: { models: catalog.models, source: catalog.catalogSource, warning: [catalog.catalogWarning, catalog.settingsWarning].filter(Boolean).join(' ') }, usage: { ...usage.snapshot(), warning: usageWarning },
-        reminders: reminders.snapshot(), reminderWarning,
+        reminders: reminders.snapshot(), reminderWarning, calendars:calendars.list(),
         recent: [...jobs].sort((a, b) => b.receivedAt.localeCompare(a.receivedAt)).slice(0, 12).map(j => ({ id: digestId(j.message.id), receivedAt: j.receivedAt, source: j.source ?? 'qq', state: j.state, summary: j.result?.summary ?? j.error ?? '等待分析', brief: j.result ? brief(j.result,400,j) : j.error ?? '等待分析', detail: j.result ? formatAnalysis(j.result) : '', documents: (j.documents ?? []).map(d => ({ name: d.name, truncated: d.truncated, warnings: d.warnings })), warnings: j.documentWarnings ?? [], deliveredToQQ: j.deliveredToQQ ?? false, usage: usage.forJob(digestId(j.message.id)) })) };
     },
     uploadDocuments,
+    downloadCalendar:id => calendars.read(id),
     async saveModelSettings(input) { await modelSettings.save(input); },
     async testAnalysis() {
       if (busy || testBusy) throw new Error('正在分析工作消息，请稍后再测试。');
